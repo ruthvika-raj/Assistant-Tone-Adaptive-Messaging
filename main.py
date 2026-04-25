@@ -11,10 +11,14 @@ from pydantic import BaseModel, Field, field_validator
 from google import genai
 from google.genai import types
 from cachetools import TTLCache
+from dotenv import load_dotenv
 import os
 import time
+import asyncio
 from typing import Literal, Optional
 import logging
+
+load_dotenv()
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -106,89 +110,20 @@ OUTPUT FORMAT:
 
 
 TONE_DEFINITIONS = {
-    "business-casual": """
-BUSINESS-CASUAL TONE:
-Think: Professional but warm, like a LinkedIn message to someone you'd genuinely like to collaborate with.
-
-Characteristics:
-- Friendly and approachable, but never unprofessional
-- Use conversational professional language
-- Contractions are OK ("I'd love to" vs "I would love to")
-- Show personality while maintaining respect
-- Similar to how you'd speak to a colleague you like
-
-Examples of good business-casual phrasing:
-- "Hi! I came across your profile..."
-- "I'd love to grab coffee and chat about..."
-- "Would you be interested in..."
-- "I noticed we both enjoy..."
-""",
-    
-    "formal": """
-FORMAL TONE:
-Think: A polite business email to a potential partner or client you're meeting for the first time.
-
-Characteristics:
-- Polished and highly respectful
-- Use complete sentences, proper grammar
-- No contractions ("I would" not "I'd")
-- Professional distance while remaining warm
-- Similar to a professional introduction email
-
-Examples of good formal phrasing:
-- "Hello, I noticed your profile and..."
-- "I would be delighted to invite you for..."
-- "I believe we may have compatible interests in..."
-- "It would be a pleasure to..."
-"""
+    "business-casual": "Rewrite in business-casual tone: warm yet professional, contractions allowed, friendly like a LinkedIn message to a colleague.",
+    "formal": "Rewrite in formal tone: polished, no contractions, complete sentences, like a professional introduction email."
 }
 
 
 FEW_SHOT_EXAMPLES = {
-    "business-casual": """
-Example 1:
-Original: "Hey! Saw your profile, seems like we have a lot in common. Want to grab coffee?"
-Rewrite: "Hi! I came across your profile and noticed we share several interests. Would you be interested in grabbing coffee sometime this week?"
-
-Example 2:
-Original: "Your startup sounds cool! I'm in tech too. We should chat."
-Rewrite: "Your startup sounds fascinating! I'm also in the tech space and would love to connect. Would you be open to a conversation?"
-
-Example 3:
-Original: "Love your profile! Noticed you're into hiking. I know some great trails, wanna check one out together?"
-Rewrite: "I really enjoyed reading your profile! I noticed you're passionate about hiking—I am too and know some excellent trails in the area. Would you like to explore one together sometime?"
-""",
-    
-    "formal": """
-Example 1:
-Original: "Hey! Saw your profile, seems like we have a lot in common. Want to grab coffee?"
-Rewrite: "Hello, I came across your profile and noticed we share several professional interests. I would be delighted to invite you for coffee at your convenience."
-
-Example 2:
-Original: "Your startup sounds cool! I'm in tech too. We should chat."
-Rewrite: "Your startup venture sounds quite compelling. I am also in the technology sector and believe we may have valuable insights to exchange. I would welcome the opportunity to connect."
-
-Example 3:
-Original: "Love your profile! Noticed you're into hiking. I know some great trails, wanna check one out together?"
-Rewrite: "I was impressed by your profile. I noticed your interest in hiking—I share this passion and am familiar with several excellent trails in the area. I would be pleased to explore one together if you are interested."
-"""
+    "business-casual": 'Original: "Hey! Saw your profile, want to grab coffee?"\nRewrite: "Hi! I came across your profile and would love to grab coffee sometime—would you be interested?"',
+    "formal": 'Original: "Hey! Saw your profile, want to grab coffee?"\nRewrite: "Hello, I came across your profile and would be delighted to invite you for coffee at your convenience."'
 }
 
 
 def build_prompt(original_message: str, tone: str) -> str:
     """Build the complete prompt for Gemini"""
-
-    user_prompt = f"""{TONE_DEFINITIONS[tone]}
-
-{FEW_SHOT_EXAMPLES[tone]}
-
-Now rewrite this message in {tone} tone:
-
-Original message: {original_message}
-
-Remember: Output ONLY the rewritten message, nothing else."""
-
-    return user_prompt
+    return f"{TONE_DEFINITIONS[tone]}\n\nExample:\n{FEW_SHOT_EXAMPLES[tone]}\n\nNow rewrite (output ONLY the rewritten message):\nOriginal: {original_message}\nRewrite:"
 
 
 # ============================================================================
@@ -244,14 +179,14 @@ async def rewrite_message_with_gemini(
         user_prompt = build_prompt(original_message, tone)
         client = get_gemini_client()
 
-        # Call Gemini API
-        response = client.models.generate_content(
+        # Call Gemini API (async to avoid blocking the event loop)
+        response = await client.aio.models.generate_content(
             model="gemini-2.5-flash",
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.7,
-                max_output_tokens=1024,
+                max_output_tokens=300,
             )
         )
 
@@ -327,15 +262,10 @@ async def rewrite_both_tones(request: MessageRewriteRequest):
     """
     overall_start = time.time()
     
-    # Generate both rewrites (could be parallelized further with asyncio.gather)
-    business_casual, bc_time = await rewrite_message_with_gemini(
-        request.original_message,
-        "business-casual"
-    )
-    
-    formal, formal_time = await rewrite_message_with_gemini(
-        request.original_message,
-        "formal"
+    # Generate both rewrites in parallel
+    (business_casual, bc_time), (formal, formal_time) = await asyncio.gather(
+        rewrite_message_with_gemini(request.original_message, "business-casual"),
+        rewrite_message_with_gemini(request.original_message, "formal"),
     )
     
     # Build response with both variants
